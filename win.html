@@ -1,0 +1,91 @@
+<!doctype html>
+<!-- BoothMateWin(윈도우 앱) 연결 페이지 — online.boothmate.co.kr/win.html 로 올린다.
+     #login&port=…&state=…  구글 로그인 → 세션 토큰을 사용자가 단추를 누르면 이 PC의 앱(127.0.0.1)으로 보낸다.
+     #buy&sku=time_5h|time_10h  지금 로그인한 계정으로 토스 결제창을 연다. 결제 뒤에는 index.html 의 기존 승인 절차가 이어받는다. -->
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex"><title>BoothMateWin 연결</title>
+<style>
+*{box-sizing:border-box;margin:0}body{min-height:100vh;display:grid;place-items:center;background:#14171f;color:#fff;font:500 17px/1.6 'Malgun Gothic',sans-serif}
+main{width:min(460px,92vw);padding:32px;background:#1b3f8f;border-left:6px solid #2f66e8;display:flex;flex-direction:column;gap:16px}
+h1{font-size:26px;line-height:1.3}button{font:inherit;font-weight:700;border:0;padding:14px;background:#fff;color:#14171f;cursor:pointer}
+button.sub{background:#00000040;color:#fff}[hidden]{display:none!important}
+</style></head><body><main>
+<h1 id="title">BoothMateWin</h1><p id="msg"></p>
+<div id="google"></div>
+<button id="go" hidden></button><button id="other" class="sub" hidden>다른 계정으로 로그인</button>
+</main><script>
+const RELAY = 'https://boothmateonline-production.up.railway.app'
+const GOOGLE_CLIENT_ID = '883406789347-icq75vmu99fb88rd4kd679p676ibc1h1.apps.googleusercontent.com'
+const TOSS_CLIENT_KEY = 'live_ck_5OWRapdA8dwO5dn5nGRBro1zEqZK'           // index.html 과 같은 공개 키
+const SKUS = { time_5h: ['5시간권', 29000], time_10h: ['10시간권', 55000] }  // 금액은 서버가 다시 검증한다
+const $ = (id) => document.getElementById(id)
+const q = new URLSearchParams(location.hash.slice(1))
+history.replaceState(null, '', location.pathname)
+const buy = Object.hasOwn(SKUS, q.get('sku') || '') ? q.get('sku') : null
+const port = Number(q.get('port')), state = q.get('state') || ''
+const linkable = Number.isInteger(port) && port > 1023 && port < 65536 && /^[0-9a-f]{48}$/.test(state)
+const fail = (m) => { $('msg').textContent = m }
+const script = (src) => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => no(new Error('불러오지 못했습니다')); document.head.append(s) })
+
+async function me() {
+  const t = localStorage.getItem('bm_session')
+  if (!t) return null
+  const r = await fetch(RELAY + '/auth/me', { headers: { Authorization: 'Bearer ' + t } })
+  return r.ok ? (await r.json()).email : null
+}
+async function signIn() {
+  $('go').hidden = $('other').hidden = true
+  $('msg').textContent = 'Boothmate Online에서 쓰는 Google 계정으로 로그인해 주세요.'
+  await script('https://accounts.google.com/gsi/client')
+  google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: async (res) => {
+    try {
+      const r = await fetch(RELAY + '/auth/google', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ idToken: res.credential }) })
+      const j = await r.json()
+      if (!r.ok || !j.token) throw new Error(j.error || r.status)
+      localStorage.setItem('bm_session', j.token)
+      // index.html 이 다른 계정으로 화면을 복원한 채 결제를 승인하지 않게 계정 표시도 같이 바꾼다
+      const old = JSON.parse(localStorage.getItem('boothmate_user') || 'null')
+      if (!old || String(old.email).toLowerCase() !== j.email) localStorage.setItem('boothmate_user', JSON.stringify({ email: j.email, name: j.email.split('@')[0] }))
+      $('google').replaceChildren()
+      ready(j.email)
+    } catch (e) { fail('로그인하지 못했습니다: ' + e.message) }
+  } })
+  google.accounts.id.renderButton($('google'), { theme: 'filled_blue', size: 'large', width: 300 })
+}
+function ready(email) {
+  $('go').hidden = $('other').hidden = false
+  if (buy) {
+    const [name, won] = SKUS[buy]
+    $('title').textContent = name + ' ' + won.toLocaleString() + '원'
+    $('msg').textContent = email + ' 계정에 채워집니다. 앱에서 쓰는 계정과 같은지 확인해 주세요.'
+    $('go').textContent = '토스로 결제하기'
+    $('go').onclick = () => pay(email).catch((e) => { if (!/CANCEL/.test(e.code || '')) fail('결제창을 열지 못했습니다: ' + e.message) })
+  } else {
+    $('msg').textContent = email + ' 계정으로 앱을 연결합니다. 앱에서 로그인을 누른 것이 맞을 때만 진행하세요.'
+    $('go').textContent = '앱에 연결'
+    $('go').onclick = sendToApp
+  }
+}
+async function pay(email) {
+  await script('https://js.tosspayments.com/v2/standard')
+  let ck = localStorage.getItem('bm_toss_customer_key')
+  if (!ck) { ck = 'bm-' + crypto.randomUUID(); localStorage.setItem('bm_toss_customer_key', ck) }
+  const [name, won] = SKUS[buy]
+  await TossPayments(TOSS_CLIENT_KEY).payment({ customerKey: ck }).requestPayment({
+    method: 'CARD', amount: { currency: 'KRW', value: won }, orderId: 'bm-' + buy + '-' + Date.now(), orderName: '부스메이트 ' + name,
+    successUrl: location.origin + '/?tossPay=success', failUrl: location.origin + '/?tossPay=fail', customerEmail: email,
+    card: { useEscrow: false, flowMode: 'DEFAULT', useCardPoint: false, useAppCardOnly: false }
+  })
+}
+function sendToApp() {
+  const f = document.createElement('form')
+  f.method = 'POST'; f.action = `http://127.0.0.1:${port}/session`
+  for (const [k, v] of [['state', state], ['token', localStorage.getItem('bm_session')]]) {
+    const i = document.createElement('input'); i.type = 'hidden'; i.name = k; i.value = v; f.append(i)
+  }
+  document.body.append(f); f.submit()
+}
+$('other').onclick = () => signIn().catch((e) => fail(e.message))
+if (!buy && !linkable) fail('BoothMateWin 앱에서 로그인이나 이용권을 눌러 주세요.')
+else me().then((email) => (email ? ready(email) : signIn())).catch((e) => fail('연결하지 못했습니다: ' + e.message))
+</script></body></html>
